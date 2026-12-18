@@ -83,6 +83,7 @@ language plpgsql
 security definer
 set search_path = public
 as $$
+#variable_conflict use_column
 declare
   v_clean_mobile text := trim(coalesce(p_mobile, ''));
   v_clean_new_code text := upper(trim(coalesce(p_referral_code, '')));
@@ -192,9 +193,9 @@ begin
       where rr.customer_mobile = v_clean_mobile
       limit 1;
 
-      select referral_code into v_final_ref_by
-      from public.referral_codes
-      where id = v_existing_reg.referral_code_id;
+      select rc.referral_code into v_final_ref_by
+      from public.referral_codes rc
+      where rc.id = v_existing_reg.referral_code_id;
 
       v_attr_outcome := 'already_attributed';
     end if;
@@ -231,6 +232,7 @@ language plpgsql
 security definer
 set search_path = public
 as $$
+#variable_conflict use_column
 declare
   v_clean_ref text := trim(coalesce(p_external_order_ref, ''));
   v_clean_mobile text := trim(coalesce(p_customer_mobile, ''));
