@@ -4,14 +4,75 @@ import React, { Suspense, useCallback, useEffect, useRef, useState } from "react
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { useLanguage } from "@/context/LanguageContext";
-import { siteConfig } from "@/config/site";
+import { siteConfig, getWhatsAppUrl } from "@/config/site";
+import type { PublicGroupPayload } from "@/lib/whatsappValidation";
 import { validateIndianMobile } from "@/lib/referralValidation";
+
+const REF_ONBOARDING_KEY = "directdeal_ref_onboarding";
+const REF_ONBOARDING_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
+
+type ReferralOnboardingStage =
+  | "welcome"
+  | "redirecting"
+  | "confirm_join"
+  | "opportunity"
+  | "form"
+  | "success"
+  | "unavailable";
+
+interface PersistedOnboardingState {
+  refCode: string;
+  stage: "welcome" | "confirm_join" | "opportunity" | "form";
+  group: PublicGroupPayload | null;
+  updatedAt: number;
+}
 
 interface CreatedReferralAccount {
   referralCode: string;
   accountStatus: "created" | "existing";
   attributionOutcome: "none" | "attributed" | "already_attributed";
   referredByCode: string | null;
+}
+
+function readPersistedOnboarding(expectedRefCode: string): PersistedOnboardingState | null {
+  try {
+    const raw =
+      window.sessionStorage.getItem(REF_ONBOARDING_KEY) ||
+      window.localStorage.getItem(REF_ONBOARDING_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as PersistedOnboardingState;
+    if (!parsed?.refCode || !parsed?.updatedAt) return null;
+    if (Date.now() - parsed.updatedAt > REF_ONBOARDING_TTL_MS) {
+      window.sessionStorage.removeItem(REF_ONBOARDING_KEY);
+      window.localStorage.removeItem(REF_ONBOARDING_KEY);
+      return null;
+    }
+    if (expectedRefCode && parsed.refCode !== expectedRefCode) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function savePersistedOnboarding(state: Omit<PersistedOnboardingState, "updatedAt">): void {
+  try {
+    const payload = JSON.stringify({ ...state, updatedAt: Date.now() });
+    window.sessionStorage.setItem(REF_ONBOARDING_KEY, payload);
+    window.localStorage.setItem(REF_ONBOARDING_KEY, payload);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function clearPersistedOnboarding(): void {
+  try {
+    window.sessionStorage.removeItem(REF_ONBOARDING_KEY);
+    window.localStorage.removeItem(REF_ONBOARDING_KEY);
+  } catch {
+    // Ignore storage errors
+  }
 }
 
 function ReferralPageContent() {
@@ -21,12 +82,19 @@ function ReferralPageContent() {
   const refCodeParam = rawRefParam ? rawRefParam.trim().toUpperCase() : "";
   const hasRefInUrl = refCodeParam.length > 0;
 
-  // Incoming ?ref=CODE validation state (preserved throughout registration)
+  // Incoming ?ref=CODE validation state (preserved throughout registration & refreshes)
   const [refCheckStatus, setRefCheckStatus] = useState<"idle" | "checking" | "valid" | "invalid">(
     hasRefInUrl ? "checking" : "idle"
   );
   const [validatedRefCode, setValidatedRefCode] = useState<string | null>(null);
   const [refValidationError, setRefValidationError] = useState<string | null>(null);
+
+  // Onboarding stage when arriving via ?ref=CODE (direct /referral starts straight on "form")
+  const [stage, setStage] = useState<ReferralOnboardingStage>(hasRefInUrl ? "welcome" : "form");
+  const [group, setGroup] = useState<PublicGroupPayload | null>(null);
+  const [showManualFallbackLink, setShowManualFallbackLink] = useState(false);
+  const [groupErrorReason, setGroupErrorReason] = useState<string | null>(null);
+  const [reportingFull, setReportingFull] = useState(false);
 
   // Registration & lookup states
   const [mobileInput, setMobileInput] = useState("");
@@ -36,6 +104,14 @@ function ReferralPageContent() {
   const [copiedLink, setCopiedLink] = useState(false);
 
   const validatedRefKeyRef = useRef<string | null>(null);
+  const groupRef = useRef<PublicGroupPayload | null>(null);
+  groupRef.current = group;
+  const stageRef = useRef<ReferralOnboardingStage>(stage);
+  stageRef.current = stage;
+
+  const supportUrl = getWhatsAppUrl(
+    "Hello DirectDeal, I opened a referral invite link and need an active WhatsApp group link."
+  );
 
   const getPublicOrigin = useCallback(() => {
     const configured = process.env.NEXT_PUBLIC_SITE_URL?.trim().replace(/\/$/, "");
@@ -50,13 +126,42 @@ function ReferralPageContent() {
     return siteConfig.url;
   }, []);
 
+  const recordClickBeacon = useCallback((groupId: string) => {
+    const payload = JSON.stringify({ groupId });
+    try {
+      if (typeof navigator !== "undefined" && typeof navigator.sendBeacon === "function") {
+        const blob = new Blob([payload], { type: "application/json" });
+        const sent = navigator.sendBeacon("/api/join/click", blob);
+        if (sent) return;
+      }
+      void fetch("/api/join/click", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: payload,
+        keepalive: true,
+      });
+    } catch {
+      // Non-blocking analytics call
+    }
+  }, []);
+
+  // Validate incoming ?ref=CODE and restore persisted onboarding progress across refreshes
   useEffect(() => {
     if (!hasRefInUrl) {
       setRefCheckStatus("idle");
       setValidatedRefCode(null);
       setRefValidationError(null);
+      setStage((curr) => (curr === "success" ? "success" : "form"));
       validatedRefKeyRef.current = null;
       return;
+    }
+
+    const restored = readPersistedOnboarding(refCodeParam);
+    if (restored) {
+      if (restored.group) setGroup(restored.group);
+      setStage(restored.stage);
+    } else {
+      setStage("welcome");
     }
 
     if (validatedRefKeyRef.current === refCodeParam) return;
@@ -104,10 +209,172 @@ function ReferralPageContent() {
     };
   }, [hasRefInUrl, refCodeParam, language]);
 
+  // Detect return from WhatsApp on mobile / desktop tab switches to move redirecting -> confirm_join
+  const syncReturnFromWhatsApp = useCallback(() => {
+    if (!hasRefInUrl) return;
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+    const saved = readPersistedOnboarding(refCodeParam);
+    if (stageRef.current === "redirecting" || saved?.stage === "confirm_join") {
+      if (saved?.group) setGroup(saved.group);
+      setStage("confirm_join");
+    }
+  }, [hasRefInUrl, refCodeParam]);
+
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        syncReturnFromWhatsApp();
+      }
+    };
+    const onPageShow = () => syncReturnFromWhatsApp();
+    const onFocus = () => syncReturnFromWhatsApp();
+
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("pageshow", onPageShow);
+    window.addEventListener("focus", onFocus);
+
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("pageshow", onPageShow);
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [syncReturnFromWhatsApp]);
+
+  const navigateToActiveGroup = useCallback(
+    (targetGroup: PublicGroupPayload, skipBeacon = false) => {
+      setGroup(targetGroup);
+      setStage("redirecting");
+      setShowManualFallbackLink(false);
+      setGroupErrorReason(null);
+
+      if (!skipBeacon) {
+        recordClickBeacon(targetGroup.id);
+      }
+
+      if (refCodeParam) {
+        savePersistedOnboarding({
+          refCode: refCodeParam,
+          stage: "confirm_join",
+          group: targetGroup,
+        });
+      }
+
+      window.setTimeout(() => {
+        setShowManualFallbackLink(true);
+      }, 1800);
+
+      // Navigate in same flow; browser Back / app return preserves ?ref= & shows confirm_join
+      window.location.assign(targetGroup.invite_url);
+    },
+    [recordClickBeacon, refCodeParam]
+  );
+
+  const handleJoinWhatsAppGroup = useCallback(
+    async (excludeId?: string) => {
+      setStage("redirecting");
+      setGroupErrorReason(null);
+      setShowManualFallbackLink(false);
+
+      try {
+        const qs = excludeId ? `?excludeId=${encodeURIComponent(excludeId)}` : "";
+        const res = await fetch(`/api/join${qs}`, { cache: "no-store" });
+        const data = await res.json();
+
+        if (res.ok && data.available && data.group) {
+          navigateToActiveGroup(data.group as PublicGroupPayload);
+        } else {
+          setGroup(null);
+          setStage("unavailable");
+          setGroupErrorReason(
+            data.message ||
+              (language === "hi"
+                ? "अभी सभी WhatsApp ग्रुप भरे हुए हैं। नया लिंक पाने के लिए DirectDeal से संपर्क करें।"
+                : "All WhatsApp groups are currently full or paused. Please contact DirectDeal.")
+          );
+        }
+      } catch {
+        setGroup(null);
+        setStage("unavailable");
+        setGroupErrorReason(
+          language === "hi"
+            ? "अभी कनेक्ट नहीं हो सका। कृपया पुनः प्रयास करें।"
+            : "Unable to connect right now. Please try again or contact DirectDeal on WhatsApp."
+        );
+      }
+    },
+    [navigateToActiveGroup, language]
+  );
+
+  const handleConfirmYes = () => {
+    if (refCodeParam) {
+      savePersistedOnboarding({
+        refCode: refCodeParam,
+        stage: "opportunity",
+        group: groupRef.current,
+      });
+    }
+    setStage("opportunity");
+  };
+
+  const handleConfirmNo = () => {
+    if (refCodeParam) {
+      savePersistedOnboarding({
+        refCode: refCodeParam,
+        stage: "welcome",
+        group: null,
+      });
+    }
+    setStage("welcome");
+  };
+
+  const handleOpenFormFromOpportunity = () => {
+    if (refCodeParam) {
+      savePersistedOnboarding({
+        refCode: refCodeParam,
+        stage: "form",
+        group: groupRef.current,
+      });
+    }
+    setMobileError(null);
+    setStage("form");
+  };
+
+  const handleReportGroupFull = async () => {
+    const currentGroup = groupRef.current;
+    if (!currentGroup || reportingFull) {
+      await handleJoinWhatsAppGroup();
+      return;
+    }
+
+    setReportingFull(true);
+    try {
+      const res = await fetch("/api/feedback", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          groupId: currentGroup.id,
+          feedbackType: "group_full",
+        }),
+      });
+      const data = await res.json();
+      if (res.ok && data.alternateGroup) {
+        navigateToActiveGroup(data.alternateGroup as PublicGroupPayload);
+        return;
+      }
+      await handleJoinWhatsAppGroup(currentGroup.id);
+    } catch {
+      await handleJoinWhatsAppGroup(currentGroup.id);
+    } finally {
+      setReportingFull(false);
+    }
+  };
+
   const handleClearInvalidRef = () => {
+    clearPersistedOnboarding();
     setRefCheckStatus("idle");
     setValidatedRefCode(null);
     setRefValidationError(null);
+    setStage("form");
   };
 
   const handleReferralSubmit = async (e: React.FormEvent) => {
@@ -121,13 +388,20 @@ function ReferralPageContent() {
       return;
     }
 
+    // Preserve incoming referral code from URL or persisted session
+    const saved = refCodeParam ? readPersistedOnboarding(refCodeParam) : null;
+    const activeRefCode =
+      validatedRefCode ||
+      (refCheckStatus === "valid" ? refCodeParam : null) ||
+      (refCheckStatus !== "invalid" && saved?.refCode ? saved.refCode : null);
+
     setSettingUpAccount(true);
     try {
       const payload: { mobile: string; referredByCode?: string } = {
         mobile: mobileCheck.value,
       };
-      if (validatedRefCode) {
-        payload.referredByCode = validatedRefCode;
+      if (activeRefCode) {
+        payload.referredByCode = activeRefCode;
       }
 
       const res = await fetch("/api/referrals/account", {
@@ -144,6 +418,7 @@ function ReferralPageContent() {
         return;
       }
 
+      clearPersistedOnboarding();
       setReferralAccount({
         referralCode: data.referralCode,
         accountStatus: data.accountStatus === "existing" ? "existing" : "created",
@@ -151,6 +426,7 @@ function ReferralPageContent() {
         referredByCode: data.referredByCode || null,
       });
       setCopiedLink(false);
+      setStage("success");
     } catch {
       setMobileError("Network error while setting up your account. Please try again.");
     } finally {
@@ -194,7 +470,7 @@ function ReferralPageContent() {
             </div>
           )}
 
-          {refCheckStatus === "valid" && validatedRefCode && (
+          {refCheckStatus === "valid" && validatedRefCode && stage !== "success" && (
             <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-secondary-container text-on-secondary-container font-label text-label-sm">
               <span>{language === "hi" ? "रेफरल कोड:" : "Invited with Referral Code:"}</span>
               <strong className="font-mono text-primary">{validatedRefCode}</strong>
@@ -212,12 +488,272 @@ function ReferralPageContent() {
                 onClick={handleClearInvalidRef}
                 className="text-label-sm font-label text-primary hover:underline shrink-0 self-start sm:self-center"
               >
-                {language === "hi" ? "कोड हटाएँ" : "Continue normally"}
+                {language === "hi" ? "बिना कोड आगे बढ़ें" : "Continue without code"}
               </button>
             </div>
           )}
 
-          {!referralAccount ? (
+          {/* STAGE 1: Referred Visitor Welcome — Join WhatsApp Group First */}
+          {stage === "welcome" && (
+            <>
+              <h1 className="font-display text-display-lg-mobile md:text-display-lg text-on-surface text-balance">
+                {language === "hi" ? (
+                  <>
+                    <span className="text-primary">DirectDeal</span> में आपका स्वागत है!
+                  </>
+                ) : (
+                  <>
+                    Welcome to <span className="text-primary">DirectDeal!</span>
+                  </>
+                )}
+              </h1>
+
+              <p className="font-body text-body-md md:text-body-lg text-on-surface-variant max-w-xl text-pretty">
+                {language === "hi"
+                  ? "बेहतरीन डील्स और ऑफर्स जानने के लिए हमारे WhatsApp डील्स ग्रुप से जुड़ें।"
+                  : "Join our WhatsApp deals group to discover exciting deals and offers."}
+              </p>
+
+              <div className="w-full max-w-md pt-gutter-xs flex flex-col items-center gap-gutter-sm">
+                <button
+                  type="button"
+                  onClick={() => void handleJoinWhatsAppGroup()}
+                  className="w-full inline-flex items-center justify-center gap-gutter-sm px-gutter-xl py-4 rounded-full bg-primary text-on-primary font-label text-title-md hover:bg-warm-cream transition-all duration-state-change shadow-lg"
+                >
+                  <span className="material-symbols-outlined text-title-lg" aria-hidden="true">
+                    chat
+                  </span>
+                  <span>
+                    {language === "hi" ? "WhatsApp ग्रुप से जुड़ें" : "Join WhatsApp Group"}
+                  </span>
+                </button>
+              </div>
+            </>
+          )}
+
+          {/* STAGE 1B: Redirecting to Active WhatsApp Group */}
+          {stage === "redirecting" && (
+            <>
+              <h1 className="font-display text-display-lg-mobile md:text-display-lg text-on-surface text-balance">
+                {language === "hi" ? (
+                  <>
+                    <span className="text-primary">DirectDeal</span> में आपका स्वागत है!
+                  </>
+                ) : (
+                  <>
+                    Welcome to <span className="text-primary">DirectDeal!</span>
+                  </>
+                )}
+              </h1>
+
+              <p className="font-body text-body-md text-on-surface-variant max-w-xl">
+                {language === "hi"
+                  ? "आपको सक्रिय WhatsApp ग्रुप पर भेजा जा रहा है..."
+                  : "Opening an active DirectDeal WhatsApp deals group for you..."}
+              </p>
+
+              <div className="w-full max-w-md pt-gutter-xs flex flex-col items-center gap-gutter-sm">
+                <div
+                  aria-live="polite"
+                  className="w-full py-4 px-6 rounded-full bg-primary text-on-primary flex items-center justify-center gap-2.5 font-label text-title-md shadow-lg"
+                >
+                  <span className="w-4 h-4 rounded-full border-2 border-on-primary border-t-transparent animate-spin" />
+                  <span>
+                    {language === "hi"
+                      ? "सीधे WhatsApp ग्रुप खोल रहे हैं..."
+                      : "Opening WhatsApp Group..."}
+                  </span>
+                </div>
+
+                {group && (
+                  <p className="font-label text-label-sm text-secondary">
+                    {language === "hi"
+                      ? `असाइन किया गया स्लॉट: ${group.group_name}`
+                      : `Connecting you to ${group.group_name}`}
+                  </p>
+                )}
+
+                {showManualFallbackLink && group && (
+                  <div className="flex flex-col items-center gap-2 pt-2">
+                    <a
+                      href={group.invite_url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={() => recordClickBeacon(group.id)}
+                      className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-full bg-surface-container border border-primary/50 text-primary font-label text-label-md hover:bg-primary hover:text-on-primary transition-colors"
+                    >
+                      <span className="material-symbols-outlined text-body-md" aria-hidden="true">
+                        open_in_new
+                      </span>
+                      <span>
+                        {language === "hi"
+                          ? "WhatsApp न खुला हो तो यहाँ टैप करें"
+                          : "Tap here if WhatsApp didn't open"}
+                      </span>
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => setStage("confirm_join")}
+                      className="font-label text-label-sm text-on-surface-variant hover:text-primary underline"
+                    >
+                      {language === "hi"
+                        ? "WhatsApp देख लिया? आगे बढ़ने के लिए यहाँ क्लिक करें"
+                        : "Back from WhatsApp? Continue here"}
+                    </button>
+                  </div>
+                )}
+              </div>
+            </>
+          )}
+
+          {/* STAGE 1C: No Active Groups Fallback */}
+          {stage === "unavailable" && (
+            <>
+              <h1 className="font-display text-display-lg-mobile md:text-display-lg text-on-surface text-balance">
+                {language === "hi" ? "ग्रुप अभी व्यस्त है" : "Groups Currently Full"}
+              </h1>
+              <div className="w-full max-w-md bg-deep-forest-green rounded-xl border border-error/40 p-gutter-md flex flex-col items-center gap-gutter-sm">
+                <span className="material-symbols-outlined text-headline-md text-primary" aria-hidden="true">
+                  support_agent
+                </span>
+                <p className="font-body text-body-sm text-on-surface-variant">
+                  {groupErrorReason ||
+                    (language === "hi"
+                      ? "अभी कोई सक्रिय ग्रुप उपलब्ध नहीं है। कृपया DirectDeal से संपर्क करें।"
+                      : "All WhatsApp groups are currently unavailable. Please contact DirectDeal for an active link.")}
+                </p>
+                <div className="flex flex-wrap items-center justify-center gap-gutter-sm pt-1">
+                  <a
+                    href={supportUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-full bg-primary text-on-primary font-label text-label-md hover:bg-warm-cream transition-colors"
+                  >
+                    <span className="material-symbols-outlined text-body-md" aria-hidden="true">
+                      chat
+                    </span>
+                    <span>
+                      {language === "hi" ? "DirectDeal से संपर्क करें" : "Contact DirectDeal Admin"}
+                    </span>
+                  </a>
+                  <button
+                    type="button"
+                    onClick={() => void handleJoinWhatsAppGroup()}
+                    className="px-4 py-2.5 rounded-full bg-surface border border-outline-variant text-on-surface font-label text-label-sm hover:border-primary transition-colors"
+                  >
+                    {language === "hi" ? "फिर से जांचें" : "Try Again"}
+                  </button>
+                </div>
+              </div>
+            </>
+          )}
+
+          {/* STAGE 2: After Returning From WhatsApp — Confirm Group Join */}
+          {stage === "confirm_join" && (
+            <>
+              <h1 className="font-display text-display-lg-mobile md:text-display-lg text-on-surface text-balance">
+                {language === "hi"
+                  ? "क्या आप हमारे WhatsApp ग्रुप से जुड़ गए हैं?"
+                  : "Have you joined our WhatsApp group?"}
+              </h1>
+
+              <p className="font-body text-body-md text-on-surface-variant max-w-xl text-pretty">
+                {language === "hi"
+                  ? "आगे बढ़ने के लिए नीचे अपना जवाब चुनें।"
+                  : "Confirm below once you have joined the DirectDeal WhatsApp group."}
+              </p>
+
+              <div className="w-full max-w-md flex flex-col gap-gutter-sm pt-gutter-xs">
+                <button
+                  type="button"
+                  onClick={handleConfirmYes}
+                  className="w-full inline-flex items-center justify-center gap-2 px-gutter-xl py-4 rounded-full bg-primary text-on-primary font-label text-title-md hover:bg-warm-cream transition-all duration-state-change shadow-lg"
+                >
+                  <span className="material-symbols-outlined text-title-lg" aria-hidden="true">
+                    check_circle
+                  </span>
+                  <span>
+                    {language === "hi" ? "हाँ, मैं जुड़ गया हूँ।" : "YES, I have joined."}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleConfirmNo}
+                  className="w-full inline-flex items-center justify-center gap-2 px-gutter-xl py-4 rounded-full bg-deep-forest-green border border-outline-variant hover:border-primary text-on-surface font-label text-title-md transition-colors"
+                >
+                  <span className="material-symbols-outlined text-title-lg text-secondary" aria-hidden="true">
+                    cancel
+                  </span>
+                  <span>{language === "hi" ? "नहीं, अभी नहीं।" : "NO, not yet."}</span>
+                </button>
+
+                {group && (
+                  <button
+                    type="button"
+                    disabled={reportingFull}
+                    onClick={() => void handleReportGroupFull()}
+                    className="pt-1 font-label text-label-sm text-on-surface-variant hover:text-primary underline disabled:opacity-50"
+                  >
+                    {reportingFull
+                      ? language === "hi"
+                        ? "दूसरा सक्रिय ग्रुप खोज रहे हैं..."
+                        : "Finding another active group..."
+                      : language === "hi"
+                        ? "ग्रुप फुल था? दूसरा सक्रिय ग्रुप लिंक पाएं"
+                        : "Previous group was full? Get another group link"}
+                  </button>
+                )}
+              </div>
+            </>
+          )}
+
+          {/* STAGE 3: Referral Opportunity Screen — Share Karo, Earn Karo! */}
+          {stage === "opportunity" && (
+            <>
+              <div className="w-14 h-14 rounded-full bg-primary/15 border border-primary/40 text-primary flex items-center justify-center">
+                <span className="material-symbols-outlined text-headline-md" aria-hidden="true">
+                  card_giftcard
+                </span>
+              </div>
+
+              <h1 className="font-display text-display-lg-mobile md:text-display-lg text-on-surface text-balance">
+                {language === "hi" ? (
+                  <>
+                    <span className="text-primary">शेयर करो, कमाओ!</span> (Share Karo, Earn Karo!)
+                  </>
+                ) : (
+                  <>
+                    Share Karo, <span className="text-primary">Earn Karo!</span>
+                  </>
+                )}
+              </h1>
+
+              <p className="font-body text-body-md md:text-body-lg text-on-surface-variant max-w-xl text-pretty">
+                {language === "hi"
+                  ? "आप अपने व्यक्तिगत रेफरल लिंक से दोस्तों को DirectDeal में आमंत्रित करके और पात्र ऑर्डर्स पर कमीशन भी कमा सकते हैं।"
+                  : "You can also earn commission by inviting your friends to DirectDeal using your personal referral link. Earn commission on eligible orders."}
+              </p>
+
+              <div className="w-full max-w-md pt-gutter-xs flex flex-col gap-gutter-sm">
+                <button
+                  type="button"
+                  onClick={handleOpenFormFromOpportunity}
+                  className="w-full inline-flex items-center justify-center gap-gutter-sm px-gutter-xl py-4 rounded-full bg-primary text-on-primary font-label text-title-md hover:bg-warm-cream transition-all duration-state-change shadow-lg"
+                >
+                  <span className="material-symbols-outlined text-title-lg" aria-hidden="true">
+                    loyalty
+                  </span>
+                  <span>
+                    {language === "hi" ? "मेरा रेफरल लिंक पाएं" : "Get My Referral Link"}
+                  </span>
+                </button>
+              </div>
+            </>
+          )}
+
+          {/* STAGE 4: Mobile Number Input & Existing/Created Referral Link */}
+          {stage === "form" && (
             <>
               <h1 className="font-display text-display-lg-mobile md:text-display-lg text-on-surface text-balance">
                 {language === "hi" ? (
@@ -309,7 +845,10 @@ function ReferralPageContent() {
                 </button>
               </form>
             </>
-          ) : (
+          )}
+
+          {stage === "success" &&
+            referralAccount &&
             (() => {
               const personalLink = `${getPublicOrigin()}/referral?ref=${encodeURIComponent(
                 referralAccount.referralCode
@@ -417,6 +956,7 @@ function ReferralPageContent() {
                       setReferralAccount(null);
                       setMobileInput("");
                       setMobileError(null);
+                      setStage("form");
                     }}
                     className="font-label text-label-sm text-on-surface-variant hover:text-primary underline"
                   >
@@ -424,25 +964,26 @@ function ReferralPageContent() {
                   </button>
                 </>
               );
-            })()
-          )}
+            })()}
 
-          <div className="w-full pt-gutter-xs border-t border-outline-variant flex flex-col sm:flex-row items-center justify-center gap-2 text-body-sm text-on-surface-variant">
-            <span>
-              {language === "hi"
-                ? "क्या आप अभी WhatsApp कम्युनिटी ग्रुप से जुड़ना चाहते हैं?"
-                : "Want to join the WhatsApp deals group directly?"}
-            </span>
-            <Link
-              href="/join"
-              className="font-label text-label-md text-primary hover:underline inline-flex items-center gap-1"
-            >
-              <span>{language === "hi" ? "WhatsApp ग्रुप से जुड़ें" : "Join WhatsApp Group"}</span>
-              <span className="material-symbols-outlined text-body-sm" aria-hidden="true">
-                arrow_forward
+          {stage !== "welcome" && stage !== "redirecting" && (
+            <div className="w-full pt-gutter-xs border-t border-outline-variant flex flex-col sm:flex-row items-center justify-center gap-2 text-body-sm text-on-surface-variant">
+              <span>
+                {language === "hi"
+                  ? "क्या आप अभी WhatsApp कम्युनिटी ग्रुप से जुड़ना चाहते हैं?"
+                  : "Want to join the WhatsApp deals group directly?"}
               </span>
-            </Link>
-          </div>
+              <Link
+                href="/join"
+                className="font-label text-label-md text-primary hover:underline inline-flex items-center gap-1"
+              >
+                <span>{language === "hi" ? "WhatsApp ग्रुप से जुड़ें" : "Join WhatsApp Group"}</span>
+                <span className="material-symbols-outlined text-body-sm" aria-hidden="true">
+                  arrow_forward
+                </span>
+              </Link>
+            </div>
+          )}
         </section>
 
         {/* Secondary Info Card */}
@@ -495,4 +1036,3 @@ export default function ReferralPage() {
     </Suspense>
   );
 }
-
