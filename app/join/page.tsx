@@ -592,7 +592,7 @@ function JoinPageContent() {
                 noValidate
                 className="w-full max-w-md flex flex-col gap-gutter-sm text-left pt-1"
               >
-                <label className="flex flex-col gap-1.5">
+                <label htmlFor="referral-mobile" className="flex flex-col gap-1.5">
                   <span className="font-label text-label-sm text-on-surface-variant">
                     {language === "hi"
                       ? "WhatsApp मोबाइल नंबर (10 अंक)"
@@ -603,6 +603,8 @@ function JoinPageContent() {
                       +91
                     </span>
                     <input
+                      id="referral-mobile"
+                      name="mobile"
                       type="tel"
                       inputMode="numeric"
                       autoComplete="tel-national"

@@ -546,14 +546,14 @@ export function AdminReferralsPanel() {
               <table className="w-full text-left border-collapse">
                 <thead>
                   <tr className="bg-surface-container-low border-b border-outline-variant font-label text-label-sm text-on-surface-variant uppercase">
-                    <th className="py-3 px-4">Code</th>
-                    <th className="py-3 px-4">Owner</th>
-                    <th className="py-3 px-4">Referral Link</th>
-                    <th className="py-3 px-4 text-right">Referred Users</th>
-                    <th className="py-3 px-4 text-right">Eligible Orders</th>
-                    <th className="py-3 px-4 text-right">Commission</th>
-                    <th className="py-3 px-4">Status</th>
-                    <th className="py-3 px-4 text-right">Actions</th>
+                    <th className="py-3 px-3">Code</th>
+                    <th className="py-3 px-3">Owner</th>
+                    <th className="py-3 px-3">Referral Link</th>
+                    <th className="py-3 px-3 text-right">Referred</th>
+                    <th className="py-3 px-3 text-right">Orders</th>
+                    <th className="py-3 px-3 text-right">Commission</th>
+                    <th className="py-3 px-3">Status</th>
+                    <th className="py-3 px-3 text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-outline-variant font-body text-body-sm">
@@ -563,10 +563,10 @@ export function AdminReferralsPanel() {
                     return (
                       <React.Fragment key={item.id}>
                         <tr className="hover:bg-surface-container-low/60 transition-colors">
-                          <td className="py-3.5 px-4 font-mono font-bold text-primary">
+                          <td className="py-3.5 px-3 font-mono font-bold text-primary whitespace-nowrap">
                             {item.referral_code}
                           </td>
-                          <td className="py-3.5 px-4">
+                          <td className="py-3.5 px-3">
                             <div className="text-on-surface font-title">{item.owner_name}</div>
                             {item.owner_mobile && (
                               <div className="text-xs text-on-surface-variant font-mono">
@@ -574,10 +574,10 @@ export function AdminReferralsPanel() {
                               </div>
                             )}
                           </td>
-                          <td className="py-3.5 px-4 max-w-xs truncate font-mono text-xs text-on-surface-variant">
+                          <td className="py-3.5 px-3 max-w-[160px] xl:max-w-[220px] truncate font-mono text-xs text-on-surface-variant">
                             {buildReferralUrl(item.referral_code)}
                           </td>
-                          <td className="py-3.5 px-4 text-right tabular-nums font-bold text-on-surface">
+                          <td className="py-3.5 px-3 text-right tabular-nums font-bold text-on-surface whitespace-nowrap">
                             <span>{item.registrations_count}</span>
                             {children.length > 0 && (
                               <button
@@ -591,13 +591,13 @@ export function AdminReferralsPanel() {
                               </button>
                             )}
                           </td>
-                          <td className="py-3.5 px-4 text-right tabular-nums text-on-surface">
+                          <td className="py-3.5 px-3 text-right tabular-nums text-on-surface whitespace-nowrap">
                             {item.eligible_orders_count}
                           </td>
-                          <td className="py-3.5 px-4 text-right tabular-nums font-semibold text-primary">
+                          <td className="py-3.5 px-3 text-right tabular-nums font-semibold text-primary whitespace-nowrap">
                             ₹{item.commission_earned.toFixed(2)}
                           </td>
-                          <td className="py-3.5 px-4">
+                          <td className="py-3.5 px-3 whitespace-nowrap">
                             <span
                               className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full font-label text-label-sm ${
                                 item.status === "active"
@@ -608,8 +608,8 @@ export function AdminReferralsPanel() {
                               {item.status === "active" ? "Active" : "Inactive"}
                             </span>
                           </td>
-                          <td className="py-3.5 px-4 text-right">
-                            <div className="inline-flex items-center gap-1.5">
+                          <td className="py-3.5 px-3 text-right">
+                            <div className="flex flex-wrap items-center justify-end gap-1.5">
                               <button
                                 type="button"
                                 onClick={() => void handleCopyLink(item)}
