@@ -56,7 +56,9 @@ export async function GET(request: Request) {
         .order("created_at", { ascending: false }),
       supabase
         .from("referral_registrations")
-        .select("id, customer_mobile, referral_code_id, assigned_group_id, registration_source, created_at")
+        .select(
+          "id, customer_mobile, referral_code_id, assigned_group_id, registration_source, whatsapp_join_status, whatsapp_confirmed_at, created_at"
+        )
         .order("created_at", { ascending: false }),
       supabase.from("whatsapp_groups").select("id, group_name"),
       supabase
@@ -82,8 +84,34 @@ export async function GET(request: Request) {
       return NextResponse.json({ error: codesError.message }, { status: 500 });
     }
 
+    let resolvedRegRows: Array<{
+      id: string;
+      customer_mobile: string;
+      referral_code_id: string;
+      assigned_group_id: string | null;
+      registration_source: string;
+      whatsapp_join_status?: string;
+      whatsapp_confirmed_at?: string | null;
+      created_at: string;
+    }> = (regRows as typeof resolvedRegRows | null) || [];
+
     if (regsError) {
-      return NextResponse.json({ error: regsError.message }, { status: 500 });
+      if (
+        regsError.code === "42703" ||
+        regsError.code === "PGRST204" ||
+        regsError.message?.includes("whatsapp_join_status")
+      ) {
+        const fallbackRegs = await supabase
+          .from("referral_registrations")
+          .select("id, customer_mobile, referral_code_id, assigned_group_id, registration_source, created_at")
+          .order("created_at", { ascending: false });
+        if (fallbackRegs.error) {
+          return NextResponse.json({ error: fallbackRegs.error.message }, { status: 500 });
+        }
+        resolvedRegRows = fallbackRegs.data || [];
+      } else {
+        return NextResponse.json({ error: regsError.message }, { status: 500 });
+      }
     }
 
     const ordersSchemaReady = !(
@@ -112,7 +140,7 @@ export async function GET(request: Request) {
     }
 
     const uniqueMobilesSet = new Set<string>();
-    for (const r of regRows || []) {
+    for (const r of resolvedRegRows) {
       uniqueMobilesSet.add(r.customer_mobile);
       regCountByCode.set(r.referral_code_id, (regCountByCode.get(r.referral_code_id) || 0) + 1);
     }
@@ -161,7 +189,7 @@ export async function GET(request: Request) {
       updated_at: c.updated_at,
     }));
 
-    const allRegistrations: AdminReferralRegistrationRecord[] = (regRows || []).map((r) => {
+    const allRegistrations: AdminReferralRegistrationRecord[] = resolvedRegRows.map((r) => {
       const codeInfo = codeMap.get(r.referral_code_id);
       return {
         id: r.id,
@@ -177,6 +205,12 @@ export async function GET(request: Request) {
         eligible_orders_count: eligibleOrdersByReg.get(r.id) || 0,
         commission_earned: commissionByReg.get(r.id) || 0,
         status: "Registered",
+        whatsapp_join_status:
+          (r as { whatsapp_join_status?: string }).whatsapp_join_status === "user_confirmed"
+            ? "user_confirmed"
+            : "pending",
+        whatsapp_confirmed_at:
+          (r as { whatsapp_confirmed_at?: string | null }).whatsapp_confirmed_at || null,
         created_at: r.created_at,
       };
     });
@@ -224,7 +258,7 @@ export async function GET(request: Request) {
         ensureDay(day).new_referral_registrations += 1;
       }
     }
-    for (const r of regRows || []) {
+    for (const r of resolvedRegRows) {
       const day = r.created_at.slice(0, 10);
       ensureDay(day).new_referred_users += 1;
     }

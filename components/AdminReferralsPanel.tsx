@@ -912,9 +912,16 @@ export function AdminReferralsPanel() {
                       </td>
                       <td className="py-3 px-4 text-on-surface-variant">{row.whatsapp_group}</td>
                       <td className="py-3 px-4">
-                        <span className="px-2.5 py-0.5 rounded-full bg-secondary-container text-on-secondary-container font-label text-label-sm">
-                          {row.status}
-                        </span>
+                        <div className="flex flex-col items-start gap-1">
+                          <span className="px-2.5 py-0.5 rounded-full bg-secondary-container text-on-secondary-container font-label text-label-sm">
+                            {row.status}
+                          </span>
+                          <span className="text-[11px] font-label text-on-surface-variant">
+                            {row.whatsapp_join_status === "user_confirmed"
+                              ? "WA: User Confirmed"
+                              : "WA: Pending"}
+                          </span>
+                        </div>
                       </td>
                     </tr>
                   ))}
@@ -928,7 +935,8 @@ export function AdminReferralsPanel() {
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-mono font-bold text-on-surface">{row.customer_mobile}</span>
                     <span className="px-2 py-0.5 rounded-full bg-secondary-container text-on-secondary-container font-label text-label-sm">
-                      {row.status}
+                      {row.status} ·{" "}
+                      {row.whatsapp_join_status === "user_confirmed" ? "WA Confirmed" : "WA Pending"}
                     </span>
                   </div>
                   <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-on-surface-variant">

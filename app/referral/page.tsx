@@ -8,22 +8,26 @@ import { siteConfig, getWhatsAppUrl } from "@/config/site";
 import type { PublicGroupPayload } from "@/lib/whatsappValidation";
 import { validateIndianMobile } from "@/lib/referralValidation";
 
-const REF_ONBOARDING_KEY = "directdeal_ref_onboarding";
-const REF_ONBOARDING_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
+const REF_SESSION_KEY = "directdeal_referral_session";
+const REF_SESSION_TTL_MS = 4 * 60 * 60 * 1000; // 4 hours
 
-type ReferralOnboardingStage =
-  | "welcome"
-  | "redirecting"
+type ReferralPageStage =
+  | "direct_form"
+  | "mobile_first"
+  | "opening_whatsapp"
   | "confirm_join"
+  | "retry_join"
   | "opportunity"
-  | "form"
-  | "success"
-  | "unavailable";
+  | "personal_link"
+  | "group_unavailable";
 
-interface PersistedOnboardingState {
-  refCode: string;
-  stage: "welcome" | "confirm_join" | "opportunity" | "form";
+interface PersistedReferralSession {
+  registrationId: string;
+  customerMobile: string;
+  originalRefCode: string;
+  stage: "awaiting_confirm" | "confirm_join" | "retry_join" | "opportunity" | "personal_link";
   group: PublicGroupPayload | null;
+  personalReferralCode: string | null;
   updatedAt: number;
 }
 
@@ -34,20 +38,22 @@ interface CreatedReferralAccount {
   referredByCode: string | null;
 }
 
-function readPersistedOnboarding(expectedRefCode: string): PersistedOnboardingState | null {
+function readReferralSession(expectedRefCode?: string): PersistedReferralSession | null {
   try {
     const raw =
-      window.sessionStorage.getItem(REF_ONBOARDING_KEY) ||
-      window.localStorage.getItem(REF_ONBOARDING_KEY);
+      window.sessionStorage.getItem(REF_SESSION_KEY) ||
+      window.localStorage.getItem(REF_SESSION_KEY);
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as PersistedOnboardingState;
-    if (!parsed?.refCode || !parsed?.updatedAt) return null;
-    if (Date.now() - parsed.updatedAt > REF_ONBOARDING_TTL_MS) {
-      window.sessionStorage.removeItem(REF_ONBOARDING_KEY);
-      window.localStorage.removeItem(REF_ONBOARDING_KEY);
+    const parsed = JSON.parse(raw) as PersistedReferralSession;
+    if (!parsed?.registrationId || !parsed?.customerMobile || !parsed?.updatedAt) {
       return null;
     }
-    if (expectedRefCode && parsed.refCode !== expectedRefCode) {
+    if (Date.now() - parsed.updatedAt > REF_SESSION_TTL_MS) {
+      window.sessionStorage.removeItem(REF_SESSION_KEY);
+      window.localStorage.removeItem(REF_SESSION_KEY);
+      return null;
+    }
+    if (expectedRefCode && parsed.originalRefCode && parsed.originalRefCode !== expectedRefCode) {
       return null;
     }
     return parsed;
@@ -56,20 +62,20 @@ function readPersistedOnboarding(expectedRefCode: string): PersistedOnboardingSt
   }
 }
 
-function savePersistedOnboarding(state: Omit<PersistedOnboardingState, "updatedAt">): void {
+function saveReferralSession(session: Omit<PersistedReferralSession, "updatedAt">): void {
   try {
-    const payload = JSON.stringify({ ...state, updatedAt: Date.now() });
-    window.sessionStorage.setItem(REF_ONBOARDING_KEY, payload);
-    window.localStorage.setItem(REF_ONBOARDING_KEY, payload);
+    const payload = JSON.stringify({ ...session, updatedAt: Date.now() });
+    window.sessionStorage.setItem(REF_SESSION_KEY, payload);
+    window.localStorage.setItem(REF_SESSION_KEY, payload);
   } catch {
     // Ignore storage errors
   }
 }
 
-function clearPersistedOnboarding(): void {
+function clearReferralSession(): void {
   try {
-    window.sessionStorage.removeItem(REF_ONBOARDING_KEY);
-    window.localStorage.removeItem(REF_ONBOARDING_KEY);
+    window.sessionStorage.removeItem(REF_SESSION_KEY);
+    window.localStorage.removeItem(REF_SESSION_KEY);
   } catch {
     // Ignore storage errors
   }
@@ -82,35 +88,44 @@ function ReferralPageContent() {
   const refCodeParam = rawRefParam ? rawRefParam.trim().toUpperCase() : "";
   const hasRefInUrl = refCodeParam.length > 0;
 
-  // Incoming ?ref=CODE validation state (preserved throughout registration & refreshes)
+  // Incoming ?ref=CODE validation state
   const [refCheckStatus, setRefCheckStatus] = useState<"idle" | "checking" | "valid" | "invalid">(
     hasRefInUrl ? "checking" : "idle"
   );
   const [validatedRefCode, setValidatedRefCode] = useState<string | null>(null);
   const [refValidationError, setRefValidationError] = useState<string | null>(null);
 
-  // Onboarding stage when arriving via ?ref=CODE (direct /referral starts straight on "form")
-  const [stage, setStage] = useState<ReferralOnboardingStage>(hasRefInUrl ? "welcome" : "form");
+  // Onboarding stage: ?ref= starts on "mobile_first", direct /referral starts on "direct_form"
+  const [stage, setStage] = useState<ReferralPageStage>(
+    hasRefInUrl ? "mobile_first" : "direct_form"
+  );
+  const [registrationId, setRegistrationId] = useState<string | null>(null);
+  const [registeredMobile, setRegisteredMobile] = useState<string>("");
+  const [originalRefCode, setOriginalRefCode] = useState<string>("");
   const [group, setGroup] = useState<PublicGroupPayload | null>(null);
   const [showManualFallbackLink, setShowManualFallbackLink] = useState(false);
   const [groupErrorReason, setGroupErrorReason] = useState<string | null>(null);
-  const [reportingFull, setReportingFull] = useState(false);
 
-  // Registration & lookup states
+  // Form / Action states
   const [mobileInput, setMobileInput] = useState("");
-  const [mobileError, setMobileError] = useState<string | null>(null);
-  const [settingUpAccount, setSettingUpAccount] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [confirmError, setConfirmError] = useState<string | null>(null);
+  const [submittingLead, setSubmittingLead] = useState(false);
+  const [confirmingJoin, setConfirmingJoin] = useState(false);
+  const [reopeningGroup, setReopeningGroup] = useState(false);
+  const [reportingFull, setReportingFull] = useState(false);
+  const [generatingCode, setGeneratingCode] = useState(false);
   const [referralAccount, setReferralAccount] = useState<CreatedReferralAccount | null>(null);
   const [copiedLink, setCopiedLink] = useState(false);
 
-  const validatedRefKeyRef = useRef<string | null>(null);
+  const hydratedRefKeyRef = useRef<string | null>(null);
   const groupRef = useRef<PublicGroupPayload | null>(null);
   groupRef.current = group;
-  const stageRef = useRef<ReferralOnboardingStage>(stage);
+  const stageRef = useRef<ReferralPageStage>(stage);
   stageRef.current = stage;
 
   const supportUrl = getWhatsAppUrl(
-    "Hello DirectDeal, I opened a referral invite link and need an active WhatsApp group link."
+    "Hello DirectDeal, I registered via a referral invite link and need an active WhatsApp group link."
   );
 
   const getPublicOrigin = useCallback(() => {
@@ -145,53 +160,156 @@ function ReferralPageContent() {
     }
   }, []);
 
-  // Validate incoming ?ref=CODE and restore persisted onboarding progress across refreshes
+  const navigateToWhatsAppGroup = useCallback(
+    (
+      targetGroup: PublicGroupPayload,
+      sessionInfo: {
+        regId: string;
+        mobile: string;
+        refCode: string;
+      },
+      skipBeacon = false
+    ) => {
+      setGroup(targetGroup);
+      setStage("opening_whatsapp");
+      setShowManualFallbackLink(false);
+      setGroupErrorReason(null);
+
+      if (!skipBeacon) {
+        recordClickBeacon(targetGroup.id);
+      }
+
+      saveReferralSession({
+        registrationId: sessionInfo.regId,
+        customerMobile: sessionInfo.mobile,
+        originalRefCode: sessionInfo.refCode,
+        stage: "awaiting_confirm",
+        group: targetGroup,
+        personalReferralCode: null,
+      });
+
+      window.setTimeout(() => {
+        setShowManualFallbackLink(true);
+      }, 1800);
+
+      // Navigate after DB registration is saved; returning shows "Have you joined our WhatsApp group?"
+      window.location.assign(targetGroup.invite_url);
+    },
+    [recordClickBeacon]
+  );
+
+  // Hydrate from backend /api/referrals/status + persisted browser session + validate ?ref=CODE
   useEffect(() => {
     if (!hasRefInUrl) {
       setRefCheckStatus("idle");
       setValidatedRefCode(null);
       setRefValidationError(null);
-      setStage((curr) => (curr === "success" ? "success" : "form"));
-      validatedRefKeyRef.current = null;
+      setStage((curr) => (curr === "personal_link" ? "personal_link" : "direct_form"));
+      hydratedRefKeyRef.current = null;
       return;
     }
 
-    const restored = readPersistedOnboarding(refCodeParam);
-    if (restored) {
-      if (restored.group) setGroup(restored.group);
-      setStage(restored.stage);
-    } else {
-      setStage("welcome");
-    }
-
-    if (validatedRefKeyRef.current === refCodeParam) return;
-    validatedRefKeyRef.current = refCodeParam;
+    if (hydratedRefKeyRef.current === refCodeParam) return;
+    hydratedRefKeyRef.current = refCodeParam;
 
     let cancelled = false;
     setRefCheckStatus("checking");
     setRefValidationError(null);
     setValidatedRefCode(null);
 
+    const saved = readReferralSession(refCodeParam);
+    if (saved) {
+      setRegistrationId(saved.registrationId);
+      setRegisteredMobile(saved.customerMobile);
+      setOriginalRefCode(saved.originalRefCode);
+      if (saved.group) setGroup(saved.group);
+      if (saved.stage === "awaiting_confirm" || saved.stage === "confirm_join") {
+        setStage("confirm_join");
+      } else if (saved.stage === "retry_join") {
+        setStage("retry_join");
+      } else if (saved.stage === "opportunity") {
+        setStage("opportunity");
+      } else if (saved.stage === "personal_link" && saved.personalReferralCode) {
+        setReferralAccount({
+          referralCode: saved.personalReferralCode,
+          accountStatus: "existing",
+          attributionOutcome: "already_attributed",
+          referredByCode: saved.originalRefCode,
+        });
+        setStage("personal_link");
+      }
+    } else {
+      setStage("mobile_first");
+    }
+
     (async () => {
       try {
-        const res = await fetch(
+        const validatePromise = fetch(
           `/api/referrals/validate?code=${encodeURIComponent(refCodeParam)}`,
           { cache: "no-store" }
         );
-        const data = await res.json();
+        const statusPromise = saved?.registrationId
+          ? fetch(`/api/referrals/status?id=${encodeURIComponent(saved.registrationId)}`, {
+              cache: "no-store",
+            })
+          : null;
+
+        const validateRes = await validatePromise;
+        const validateData = await validateRes.json();
         if (cancelled) return;
 
-        if (res.ok && data.valid && data.referralCode) {
-          setValidatedRefCode(data.referralCode);
+        if (validateRes.ok && validateData.valid && validateData.referralCode) {
+          setValidatedRefCode(validateData.referralCode);
           setRefCheckStatus("valid");
         } else {
           setRefCheckStatus("invalid");
           setRefValidationError(
-            data.message ||
+            validateData.message ||
               (language === "hi"
                 ? "यह रेफरल लिंक अमान्य या निष्क्रिय है।"
                 : "This referral link is invalid or no longer active.")
           );
+        }
+
+        if (statusPromise) {
+          const statusRes = await statusPromise;
+          if (statusRes.ok && !cancelled) {
+            const st = await statusRes.json();
+            if (st.ok && st.registrationId) {
+              const trueOrigRef = st.originalRefCode || saved?.originalRefCode || refCodeParam;
+              setRegistrationId(st.registrationId);
+              setRegisteredMobile(st.customerMobile);
+              setOriginalRefCode(trueOrigRef);
+
+              if (st.personalReferralCode) {
+                setReferralAccount({
+                  referralCode: st.personalReferralCode,
+                  accountStatus: "existing",
+                  attributionOutcome: "already_attributed",
+                  referredByCode: trueOrigRef,
+                });
+                setStage("personal_link");
+                saveReferralSession({
+                  registrationId: st.registrationId,
+                  customerMobile: st.customerMobile,
+                  originalRefCode: trueOrigRef,
+                  stage: "personal_link",
+                  group: saved?.group || null,
+                  personalReferralCode: st.personalReferralCode,
+                });
+              } else if (st.whatsappJoinStatus === "user_confirmed") {
+                setStage("opportunity");
+                saveReferralSession({
+                  registrationId: st.registrationId,
+                  customerMobile: st.customerMobile,
+                  originalRefCode: trueOrigRef,
+                  stage: "opportunity",
+                  group: saved?.group || null,
+                  personalReferralCode: null,
+                });
+              }
+            }
+          }
         }
       } catch {
         if (cancelled) return;
@@ -209,13 +327,24 @@ function ReferralPageContent() {
     };
   }, [hasRefInUrl, refCodeParam, language]);
 
-  // Detect return from WhatsApp on mobile / desktop tab switches to move redirecting -> confirm_join
+  // Detect browser return from WhatsApp and immediately ask "Have you joined our WhatsApp group?"
   const syncReturnFromWhatsApp = useCallback(() => {
     if (!hasRefInUrl) return;
     if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
-    const saved = readPersistedOnboarding(refCodeParam);
-    if (stageRef.current === "redirecting" || saved?.stage === "confirm_join") {
-      if (saved?.group) setGroup(saved.group);
+
+    const saved = readReferralSession(refCodeParam);
+    if (stageRef.current === "opening_whatsapp" || saved?.stage === "awaiting_confirm") {
+      if (saved?.registrationId) {
+        setRegistrationId(saved.registrationId);
+        setRegisteredMobile(saved.customerMobile);
+        setOriginalRefCode(saved.originalRefCode);
+        if (saved.group) setGroup(saved.group);
+        saveReferralSession({
+          ...saved,
+          stage: "confirm_join",
+        });
+      }
+      setConfirmError(null);
       setStage("confirm_join");
     }
   }, [hasRefInUrl, refCodeParam]);
@@ -240,109 +369,171 @@ function ReferralPageContent() {
     };
   }, [syncReturnFromWhatsApp]);
 
-  const navigateToActiveGroup = useCallback(
-    (targetGroup: PublicGroupPayload, skipBeacon = false) => {
-      setGroup(targetGroup);
-      setStage("redirecting");
-      setShowManualFallbackLink(false);
-      setGroupErrorReason(null);
+  // STEP 1 & 2 handler (when ?ref=CODE): save mobile + original referrer FIRST, ONLY THEN open WhatsApp
+  const handleLeadRegistrationSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (submittingLead) return;
+    setFormError(null);
 
-      if (!skipBeacon) {
-        recordClickBeacon(targetGroup.id);
+    const mobileCheck = validateIndianMobile(mobileInput);
+    if (!mobileCheck.ok) {
+      setFormError(mobileCheck.error);
+      return;
+    }
+
+    const codeToUse = validatedRefCode || refCodeParam;
+    if (!codeToUse) {
+      setFormError("Invalid referral link.");
+      return;
+    }
+
+    setSubmittingLead(true);
+    try {
+      const res = await fetch("/api/referrals/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          customerMobile: mobileCheck.value,
+          referralCode: codeToUse,
+          registrationSource: "referral_page",
+        }),
+      });
+      const data = await res.json();
+
+      // Critical invariant: NEVER redirect to WhatsApp if DB registration fails
+      if (!res.ok || !data.ok || !data.registrationId) {
+        setFormError(
+          data.error || "Unable to save your registration right now. Please try again."
+        );
+        return;
       }
 
-      if (refCodeParam) {
-        savePersistedOnboarding({
-          refCode: refCodeParam,
-          stage: "confirm_join",
-          group: targetGroup,
+      const trueOrigRef = data.referredByCode || codeToUse;
+      setRegistrationId(data.registrationId);
+      setRegisteredMobile(mobileCheck.value);
+      setOriginalRefCode(trueOrigRef);
+
+      if (data.personalReferralCode) {
+        setReferralAccount({
+          referralCode: data.personalReferralCode,
+          accountStatus: "existing",
+          attributionOutcome: "already_attributed",
+          referredByCode: trueOrigRef,
         });
+        saveReferralSession({
+          registrationId: data.registrationId,
+          customerMobile: mobileCheck.value,
+          originalRefCode: trueOrigRef,
+          stage: "personal_link",
+          group: data.group || null,
+          personalReferralCode: data.personalReferralCode,
+        });
+        setStage("personal_link");
+        return;
       }
 
-      window.setTimeout(() => {
-        setShowManualFallbackLink(true);
-      }, 1800);
+      if (data.whatsappJoinStatus === "user_confirmed") {
+        saveReferralSession({
+          registrationId: data.registrationId,
+          customerMobile: mobileCheck.value,
+          originalRefCode: trueOrigRef,
+          stage: "opportunity",
+          group: data.group || null,
+          personalReferralCode: null,
+        });
+        setStage("opportunity");
+        return;
+      }
 
-      // Navigate in same flow; browser Back / app return preserves ?ref= & shows confirm_join
-      window.location.assign(targetGroup.invite_url);
-    },
-    [recordClickBeacon, refCodeParam]
-  );
-
-  const handleJoinWhatsAppGroup = useCallback(
-    async (excludeId?: string) => {
-      setStage("redirecting");
-      setGroupErrorReason(null);
-      setShowManualFallbackLink(false);
-
-      try {
-        const qs = excludeId ? `?excludeId=${encodeURIComponent(excludeId)}` : "";
-        const res = await fetch(`/api/join${qs}`, { cache: "no-store" });
-        const data = await res.json();
-
-        if (res.ok && data.available && data.group) {
-          navigateToActiveGroup(data.group as PublicGroupPayload);
-        } else {
-          setGroup(null);
-          setStage("unavailable");
-          setGroupErrorReason(
-            data.message ||
-              (language === "hi"
-                ? "अभी सभी WhatsApp ग्रुप भरे हुए हैं। नया लिंक पाने के लिए DirectDeal से संपर्क करें।"
-                : "All WhatsApp groups are currently full or paused. Please contact DirectDeal.")
-          );
-        }
-      } catch {
+      if (data.group) {
+        // Click was already incremented server-side inside /api/referrals/register
+        navigateToWhatsAppGroup(
+          data.group as PublicGroupPayload,
+          {
+            regId: data.registrationId,
+            mobile: mobileCheck.value,
+            refCode: trueOrigRef,
+          },
+          true
+        );
+      } else {
+        saveReferralSession({
+          registrationId: data.registrationId,
+          customerMobile: mobileCheck.value,
+          originalRefCode: trueOrigRef,
+          stage: "retry_join",
+          group: null,
+          personalReferralCode: null,
+        });
         setGroup(null);
-        setStage("unavailable");
         setGroupErrorReason(
           language === "hi"
-            ? "अभी कनेक्ट नहीं हो सका। कृपया पुनः प्रयास करें।"
-            : "Unable to connect right now. Please try again or contact DirectDeal on WhatsApp."
+            ? "आपका नंबर सुरक्षित हो गया है, लेकिन अभी सभी WhatsApp ग्रुप भरे हुए हैं। कृपया DirectDeal से संपर्क करें।"
+            : "Your number is registered, but all WhatsApp groups are currently full. Please contact DirectDeal."
         );
+        setStage("group_unavailable");
       }
-    },
-    [navigateToActiveGroup, language]
-  );
-
-  const handleConfirmYes = () => {
-    if (refCodeParam) {
-      savePersistedOnboarding({
-        refCode: refCodeParam,
-        stage: "opportunity",
-        group: groupRef.current,
-      });
+    } catch {
+      setFormError("Network error while saving registration. Please check your connection and try again.");
+    } finally {
+      setSubmittingLead(false);
     }
-    setStage("opportunity");
   };
 
+  // STEP 4 Option 2: NO, NOT YET -> offer Join WhatsApp Group again while keeping mobile + original referrer
   const handleConfirmNo = () => {
-    if (refCodeParam) {
-      savePersistedOnboarding({
-        refCode: refCodeParam,
-        stage: "welcome",
-        group: null,
+    setConfirmError(null);
+    if (registrationId && registeredMobile) {
+      saveReferralSession({
+        registrationId,
+        customerMobile: registeredMobile,
+        originalRefCode: originalRefCode || refCodeParam,
+        stage: "retry_join",
+        group: groupRef.current,
+        personalReferralCode: null,
       });
     }
-    setStage("welcome");
+    setStage("retry_join");
   };
 
-  const handleOpenFormFromOpportunity = () => {
-    if (refCodeParam) {
-      savePersistedOnboarding({
-        refCode: refCodeParam,
-        stage: "form",
-        group: groupRef.current,
-      });
+  const handleReopenWhatsAppGroup = async (excludeId?: string) => {
+    if (reopeningGroup) return;
+    setReopeningGroup(true);
+    setGroupErrorReason(null);
+
+    try {
+      const qs = excludeId ? `?excludeId=${encodeURIComponent(excludeId)}` : "";
+      const res = await fetch(`/api/join${qs}`, { cache: "no-store" });
+      const data = await res.json();
+
+      if (res.ok && data.available && data.group) {
+        navigateToWhatsAppGroup(data.group as PublicGroupPayload, {
+          regId: registrationId || "",
+          mobile: registeredMobile,
+          refCode: originalRefCode || refCodeParam,
+        });
+      } else {
+        setGroup(null);
+        setGroupErrorReason(
+          data.message ||
+            (language === "hi"
+              ? "अभी सभी WhatsApp ग्रुप भरे हुए हैं। नया लिंक पाने के लिए DirectDeal से संपर्क करें।"
+              : "All WhatsApp groups are currently full or paused. Please contact DirectDeal.")
+        );
+        setStage("group_unavailable");
+      }
+    } catch {
+      setGroupErrorReason("Unable to connect right now. Please try again.");
+      setStage("group_unavailable");
+    } finally {
+      setReopeningGroup(false);
     }
-    setMobileError(null);
-    setStage("form");
   };
 
   const handleReportGroupFull = async () => {
     const currentGroup = groupRef.current;
     if (!currentGroup || reportingFull) {
-      await handleJoinWhatsAppGroup();
+      await handleReopenWhatsAppGroup();
       return;
     }
 
@@ -358,50 +549,84 @@ function ReferralPageContent() {
       });
       const data = await res.json();
       if (res.ok && data.alternateGroup) {
-        navigateToActiveGroup(data.alternateGroup as PublicGroupPayload);
+        navigateToWhatsAppGroup(data.alternateGroup as PublicGroupPayload, {
+          regId: registrationId || "",
+          mobile: registeredMobile,
+          refCode: originalRefCode || refCodeParam,
+        });
         return;
       }
-      await handleJoinWhatsAppGroup(currentGroup.id);
+      await handleReopenWhatsAppGroup(currentGroup.id);
     } catch {
-      await handleJoinWhatsAppGroup(currentGroup.id);
+      await handleReopenWhatsAppGroup(currentGroup.id);
     } finally {
       setReportingFull(false);
     }
   };
 
-  const handleClearInvalidRef = () => {
-    clearPersistedOnboarding();
-    setRefCheckStatus("idle");
-    setValidatedRefCode(null);
-    setRefValidationError(null);
-    setStage("form");
-  };
+  // STEP 4 Option 1: YES, I HAVE JOINED -> persist User Confirmed + timestamp, move to Share Karo, Earn Karo!
+  const handleConfirmYes = async () => {
+    if (confirmingJoin) return;
+    setConfirmError(null);
 
-  const handleReferralSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (settingUpAccount) return;
-    setMobileError(null);
-
-    const mobileCheck = validateIndianMobile(mobileInput);
-    if (!mobileCheck.ok) {
-      setMobileError(mobileCheck.error);
+    if (!registrationId || !registeredMobile) {
+      setConfirmError("Session details are missing. Please refresh or re-enter your number.");
       return;
     }
 
-    // Preserve incoming referral code from URL or persisted session
-    const saved = refCodeParam ? readPersistedOnboarding(refCodeParam) : null;
-    const activeRefCode =
-      validatedRefCode ||
-      (refCheckStatus === "valid" ? refCodeParam : null) ||
-      (refCheckStatus !== "invalid" && saved?.refCode ? saved.refCode : null);
+    setConfirmingJoin(true);
+    try {
+      const res = await fetch("/api/referrals/confirm-join", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          registrationId,
+          customerMobile: registeredMobile,
+        }),
+      });
+      const data = await res.json();
 
-    setSettingUpAccount(true);
+      if (!res.ok || !data.ok) {
+        setConfirmError(
+          data.error || "Unable to save your confirmation right now. Please try again."
+        );
+        return;
+      }
+
+      saveReferralSession({
+        registrationId,
+        customerMobile: registeredMobile,
+        originalRefCode: originalRefCode || refCodeParam,
+        stage: "opportunity",
+        group: groupRef.current,
+        personalReferralCode: null,
+      });
+      setStage("opportunity");
+    } catch {
+      setConfirmError("Network error while saving confirmation. Please try again.");
+    } finally {
+      setConfirmingJoin(false);
+    }
+  };
+
+  // STEP 5 CTA: "Get My Referral Link" using already-registered mobile (no second mobile input!)
+  const handleGeneratePersonalLink = async () => {
+    if (generatingCode) return;
+    setFormError(null);
+
+    if (!registeredMobile) {
+      setStage("direct_form");
+      return;
+    }
+
+    setGeneratingCode(true);
     try {
       const payload: { mobile: string; referredByCode?: string } = {
-        mobile: mobileCheck.value,
+        mobile: registeredMobile,
       };
-      if (activeRefCode) {
-        payload.referredByCode = activeRefCode;
+      const origRef = originalRefCode || validatedRefCode || refCodeParam;
+      if (origRef) {
+        payload.referredByCode = origRef;
       }
 
       const res = await fetch("/api/referrals/account", {
@@ -412,13 +637,66 @@ function ReferralPageContent() {
       const data = await res.json();
 
       if (!res.ok || !data.ok || !data.referralCode) {
-        setMobileError(
+        setFormError(
+          data.error || "Unable to generate your referral link right now. Please try again."
+        );
+        return;
+      }
+
+      if (registrationId) {
+        saveReferralSession({
+          registrationId,
+          customerMobile: registeredMobile,
+          originalRefCode: origRef,
+          stage: "personal_link",
+          group: groupRef.current,
+          personalReferralCode: data.referralCode,
+        });
+      }
+
+      setReferralAccount({
+        referralCode: data.referralCode,
+        accountStatus: data.accountStatus === "existing" ? "existing" : "created",
+        attributionOutcome: data.attributionOutcome || "already_attributed",
+        referredByCode: data.referredByCode || origRef || null,
+      });
+      setCopiedLink(false);
+      setStage("personal_link");
+    } catch {
+      setFormError("Network error while generating your referral link. Please try again.");
+    } finally {
+      setGeneratingCode(false);
+    }
+  };
+
+  // Direct /referral (NO ?ref= param) form submit — preserved existing functionality
+  const handleDirectReferralSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (generatingCode) return;
+    setFormError(null);
+
+    const mobileCheck = validateIndianMobile(mobileInput);
+    if (!mobileCheck.ok) {
+      setFormError(mobileCheck.error);
+      return;
+    }
+
+    setGeneratingCode(true);
+    try {
+      const res = await fetch("/api/referrals/account", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mobile: mobileCheck.value }),
+      });
+      const data = await res.json();
+
+      if (!res.ok || !data.ok || !data.referralCode) {
+        setFormError(
           data.error || "Unable to set up your referral account right now. Please try again."
         );
         return;
       }
 
-      clearPersistedOnboarding();
       setReferralAccount({
         referralCode: data.referralCode,
         accountStatus: data.accountStatus === "existing" ? "existing" : "created",
@@ -426,12 +704,21 @@ function ReferralPageContent() {
         referredByCode: data.referredByCode || null,
       });
       setCopiedLink(false);
-      setStage("success");
+      setStage("personal_link");
     } catch {
-      setMobileError("Network error while setting up your account. Please try again.");
+      setFormError("Network error while setting up your account. Please try again.");
     } finally {
-      setSettingUpAccount(false);
+      setGeneratingCode(false);
     }
+  };
+
+  const handleClearInvalidRef = () => {
+    clearReferralSession();
+    setRefCheckStatus("idle");
+    setValidatedRefCode(null);
+    setRefValidationError(null);
+    setOriginalRefCode("");
+    setStage("direct_form");
   };
 
   const handleCopyPersonalLink = async (link: string) => {
@@ -470,10 +757,10 @@ function ReferralPageContent() {
             </div>
           )}
 
-          {refCheckStatus === "valid" && validatedRefCode && stage !== "success" && (
+          {refCheckStatus === "valid" && validatedRefCode && stage !== "personal_link" && (
             <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-secondary-container text-on-secondary-container font-label text-label-sm">
               <span>{language === "hi" ? "रेफरल कोड:" : "Invited with Referral Code:"}</span>
-              <strong className="font-mono text-primary">{validatedRefCode}</strong>
+              <strong className="font-mono text-primary">{originalRefCode || validatedRefCode}</strong>
             </div>
           )}
 
@@ -493,8 +780,8 @@ function ReferralPageContent() {
             </div>
           )}
 
-          {/* STAGE 1: Referred Visitor Welcome — Join WhatsApp Group First */}
-          {stage === "welcome" && (
+          {/* STEP 1 (?ref=CODE): Mobile Number FIRST — No Direct WhatsApp Button Before Saving */}
+          {stage === "mobile_first" && (
             <>
               <h1 className="font-display text-display-lg-mobile md:text-display-lg text-on-surface text-balance">
                 {language === "hi" ? (
@@ -510,29 +797,88 @@ function ReferralPageContent() {
 
               <p className="font-body text-body-md md:text-body-lg text-on-surface-variant max-w-xl text-pretty">
                 {language === "hi"
-                  ? "बेहतरीन डील्स और ऑफर्स जानने के लिए हमारे WhatsApp डील्स ग्रुप से जुड़ें।"
-                  : "Join our WhatsApp deals group to discover exciting deals and offers."}
+                  ? "आगे बढ़ने और हमारी डील्स कम्युनिटी से जुड़ने के लिए अपना WhatsApp मोबाइल नंबर दर्ज करें।"
+                  : "Enter your WhatsApp mobile number to continue and join our deals community."}
               </p>
 
-              <div className="w-full max-w-md pt-gutter-xs flex flex-col items-center gap-gutter-sm">
+              <form
+                onSubmit={handleLeadRegistrationSubmit}
+                noValidate
+                className="w-full max-w-md flex flex-col gap-gutter-sm text-left pt-1"
+              >
+                <label htmlFor="referral-mobile" className="flex flex-col gap-1.5">
+                  <span className="font-label text-label-sm text-on-surface-variant">
+                    {language === "hi"
+                      ? "WhatsApp मोबाइल नंबर (10 अंक)"
+                      : "Indian WhatsApp Mobile Number (10 digits)"}
+                  </span>
+                  <div className="flex items-center rounded-full bg-deep-forest-green border border-outline-variant focus-within:border-primary overflow-hidden px-4">
+                    <span className="font-label text-label-md text-secondary pr-3 border-r border-outline-variant select-none">
+                      +91
+                    </span>
+                    <input
+                      id="referral-mobile"
+                      name="mobile"
+                      type="tel"
+                      inputMode="numeric"
+                      autoComplete="tel-national"
+                      maxLength={10}
+                      value={mobileInput}
+                      disabled={submittingLead}
+                      onChange={(e) => {
+                        const digits = e.target.value.replace(/\D/g, "").slice(0, 10);
+                        setMobileInput(digits);
+                        if (formError) setFormError(null);
+                      }}
+                      placeholder="9876543210"
+                      aria-label="10-digit WhatsApp mobile number"
+                      className="w-full bg-transparent px-3 py-3.5 text-on-surface font-body text-body-md focus:outline-none placeholder-on-surface-variant/60 disabled:opacity-60"
+                    />
+                  </div>
+                </label>
+
+                {formError && (
+                  <p
+                    role="alert"
+                    className="px-3 py-2 rounded-lg bg-error-container/60 text-on-error-container font-body text-body-sm"
+                  >
+                    {formError}
+                  </p>
+                )}
+
                 <button
-                  type="button"
-                  onClick={() => void handleJoinWhatsAppGroup()}
-                  className="w-full inline-flex items-center justify-center gap-gutter-sm px-gutter-xl py-4 rounded-full bg-primary text-on-primary font-label text-title-md hover:bg-warm-cream transition-all duration-state-change shadow-lg"
+                  type="submit"
+                  disabled={submittingLead}
+                  className="w-full inline-flex items-center justify-center gap-gutter-sm px-gutter-xl py-4 rounded-full bg-primary text-on-primary font-label text-title-md hover:bg-warm-cream disabled:opacity-70 transition-all duration-state-change shadow-lg"
                 >
-                  <span className="material-symbols-outlined text-title-lg" aria-hidden="true">
-                    chat
-                  </span>
-                  <span>
-                    {language === "hi" ? "WhatsApp ग्रुप से जुड़ें" : "Join WhatsApp Group"}
-                  </span>
+                  {submittingLead ? (
+                    <>
+                      <span className="w-4 h-4 rounded-full border-2 border-on-primary border-t-transparent animate-spin" />
+                      <span>
+                        {language === "hi"
+                          ? "पंजीकरण सहेजा जा रहा है..."
+                          : "Saving & Opening WhatsApp..."}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <span className="material-symbols-outlined text-title-lg" aria-hidden="true">
+                        chat
+                      </span>
+                      <span>
+                        {language === "hi"
+                          ? "आगे बढ़ें और WhatsApp ग्रुप से जुड़ें"
+                          : "Continue & Join WhatsApp Group"}
+                      </span>
+                    </>
+                  )}
                 </button>
-              </div>
+              </form>
             </>
           )}
 
-          {/* STAGE 1B: Redirecting to Active WhatsApp Group */}
-          {stage === "redirecting" && (
+          {/* STEP 3: Opening WhatsApp Group (Only AFTER registration saved) */}
+          {stage === "opening_whatsapp" && (
             <>
               <h1 className="font-display text-display-lg-mobile md:text-display-lg text-on-surface text-balance">
                 {language === "hi" ? (
@@ -548,8 +894,8 @@ function ReferralPageContent() {
 
               <p className="font-body text-body-md text-on-surface-variant max-w-xl">
                 {language === "hi"
-                  ? "आपको सक्रिय WhatsApp ग्रुप पर भेजा जा रहा है..."
-                  : "Opening an active DirectDeal WhatsApp deals group for you..."}
+                  ? "आपका नंबर सहेजा गया है। अब सक्रिय WhatsApp ग्रुप खोल रहे हैं..."
+                  : "Registration saved! Opening an active DirectDeal WhatsApp deals group..."}
               </p>
 
               <div className="w-full max-w-md pt-gutter-xs flex flex-col items-center gap-gutter-sm">
@@ -606,8 +952,136 @@ function ReferralPageContent() {
             </>
           )}
 
-          {/* STAGE 1C: No Active Groups Fallback */}
-          {stage === "unavailable" && (
+          {/* STEP 4: Return From WhatsApp — Confirm Group Join */}
+          {stage === "confirm_join" && (
+            <>
+              <h1 className="font-display text-display-lg-mobile md:text-display-lg text-on-surface text-balance">
+                {language === "hi"
+                  ? "क्या आप हमारे WhatsApp ग्रुप से जुड़ गए हैं?"
+                  : "Have you joined our WhatsApp group?"}
+              </h1>
+
+              {registeredMobile && (
+                <p className="font-body text-body-sm text-secondary">
+                  {language === "hi"
+                    ? `पंजीकृत नंबर: +91 ${registeredMobile}`
+                    : `Registered mobile: +91 ${registeredMobile}`}
+                </p>
+              )}
+
+              {confirmError && (
+                <p
+                  role="alert"
+                  className="w-full max-w-md px-3 py-2 rounded-lg bg-error-container/60 text-on-error-container font-body text-body-sm"
+                >
+                  {confirmError}
+                </p>
+              )}
+
+              <div className="w-full max-w-md flex flex-col gap-gutter-sm pt-gutter-xs">
+                <button
+                  type="button"
+                  disabled={confirmingJoin}
+                  onClick={() => void handleConfirmYes()}
+                  className="w-full inline-flex items-center justify-center gap-2 px-gutter-xl py-4 rounded-full bg-primary text-on-primary font-label text-title-md hover:bg-warm-cream disabled:opacity-70 transition-all duration-state-change shadow-lg"
+                >
+                  <span className="material-symbols-outlined text-title-lg" aria-hidden="true">
+                    check_circle
+                  </span>
+                  <span>
+                    {confirmingJoin
+                      ? language === "hi"
+                        ? "पुष्टि सहेजी जा रही है..."
+                        : "Saving confirmation..."
+                      : language === "hi"
+                        ? "हाँ, मैं जुड़ गया हूँ"
+                        : "YES, I HAVE JOINED"}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={confirmingJoin}
+                  onClick={handleConfirmNo}
+                  className="w-full inline-flex items-center justify-center gap-2 px-gutter-xl py-4 rounded-full bg-deep-forest-green border border-outline-variant hover:border-primary text-on-surface font-label text-title-md transition-colors"
+                >
+                  <span className="material-symbols-outlined text-title-lg text-secondary" aria-hidden="true">
+                    cancel
+                  </span>
+                  <span>{language === "hi" ? "नहीं, अभी नहीं" : "NO, NOT YET"}</span>
+                </button>
+              </div>
+            </>
+          )}
+
+          {/* STEP 4B: Selected NO — Allow Re-Joining WhatsApp Group Without Re-Entering Mobile */}
+          {stage === "retry_join" && (
+            <>
+              <h1 className="font-display text-display-lg-mobile md:text-display-lg text-on-surface text-balance">
+                {language === "hi"
+                  ? "पहले WhatsApp ग्रुप से जुड़ें"
+                  : "Join the WhatsApp Deals Group"}
+              </h1>
+
+              <p className="font-body text-body-md text-on-surface-variant max-w-xl text-pretty">
+                {language === "hi"
+                  ? `आपका मोबाइल नंबर (+91 ${registeredMobile}) पहले से सुरक्षित है। नीचे दिए बटन से ग्रुप से जुड़ें और वापस आएं।`
+                  : `Your mobile number (+91 ${registeredMobile}) is already saved. Tap below to open the WhatsApp group and confirm once you have joined.`}
+              </p>
+
+              <div className="w-full max-w-md flex flex-col gap-gutter-sm pt-gutter-xs">
+                <button
+                  type="button"
+                  disabled={reopeningGroup}
+                  onClick={() => void handleReopenWhatsAppGroup()}
+                  className="w-full inline-flex items-center justify-center gap-gutter-sm px-gutter-xl py-4 rounded-full bg-primary text-on-primary font-label text-title-md hover:bg-warm-cream disabled:opacity-70 transition-all duration-state-change shadow-lg"
+                >
+                  <span className="material-symbols-outlined text-title-lg" aria-hidden="true">
+                    chat
+                  </span>
+                  <span>
+                    {reopeningGroup
+                      ? language === "hi"
+                        ? "ग्रुप खोल रहे हैं..."
+                        : "Opening WhatsApp Group..."
+                      : language === "hi"
+                        ? "WhatsApp ग्रुप से जुड़ें"
+                        : "Join WhatsApp Group"}
+                  </span>
+                </button>
+
+                {group && (
+                  <button
+                    type="button"
+                    disabled={reportingFull}
+                    onClick={() => void handleReportGroupFull()}
+                    className="font-label text-label-sm text-on-surface-variant hover:text-primary underline disabled:opacity-50"
+                  >
+                    {reportingFull
+                      ? language === "hi"
+                        ? "दूसरा सक्रिय ग्रुप खोज रहे हैं..."
+                        : "Finding another active group..."
+                      : language === "hi"
+                        ? "ग्रुप फुल था? दूसरा सक्रिय ग्रुप लिंक पाएं"
+                        : "Previous group was full? Try another group link"}
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => setStage("confirm_join")}
+                  className="font-label text-label-sm text-secondary hover:text-primary underline"
+                >
+                  {language === "hi"
+                    ? "मैं जुड़ गया हूँ, आगे बढ़ें"
+                    : "I have joined now — continue"}
+                </button>
+              </div>
+            </>
+          )}
+
+          {/* Group Unavailable Fallback */}
+          {stage === "group_unavailable" && (
             <>
               <h1 className="font-display text-display-lg-mobile md:text-display-lg text-on-surface text-balance">
                 {language === "hi" ? "ग्रुप अभी व्यस्त है" : "Groups Currently Full"}
@@ -618,9 +1092,7 @@ function ReferralPageContent() {
                 </span>
                 <p className="font-body text-body-sm text-on-surface-variant">
                   {groupErrorReason ||
-                    (language === "hi"
-                      ? "अभी कोई सक्रिय ग्रुप उपलब्ध नहीं है। कृपया DirectDeal से संपर्क करें।"
-                      : "All WhatsApp groups are currently unavailable. Please contact DirectDeal for an active link.")}
+                    "Your number is registered, and all WhatsApp groups are currently unavailable. Please contact DirectDeal for an invite."}
                 </p>
                 <div className="flex flex-wrap items-center justify-center gap-gutter-sm pt-1">
                   <a
@@ -638,7 +1110,7 @@ function ReferralPageContent() {
                   </a>
                   <button
                     type="button"
-                    onClick={() => void handleJoinWhatsAppGroup()}
+                    onClick={() => void handleReopenWhatsAppGroup()}
                     className="px-4 py-2.5 rounded-full bg-surface border border-outline-variant text-on-surface font-label text-label-sm hover:border-primary transition-colors"
                   >
                     {language === "hi" ? "फिर से जांचें" : "Try Again"}
@@ -648,67 +1120,7 @@ function ReferralPageContent() {
             </>
           )}
 
-          {/* STAGE 2: After Returning From WhatsApp — Confirm Group Join */}
-          {stage === "confirm_join" && (
-            <>
-              <h1 className="font-display text-display-lg-mobile md:text-display-lg text-on-surface text-balance">
-                {language === "hi"
-                  ? "क्या आप हमारे WhatsApp ग्रुप से जुड़ गए हैं?"
-                  : "Have you joined our WhatsApp group?"}
-              </h1>
-
-              <p className="font-body text-body-md text-on-surface-variant max-w-xl text-pretty">
-                {language === "hi"
-                  ? "आगे बढ़ने के लिए नीचे अपना जवाब चुनें।"
-                  : "Confirm below once you have joined the DirectDeal WhatsApp group."}
-              </p>
-
-              <div className="w-full max-w-md flex flex-col gap-gutter-sm pt-gutter-xs">
-                <button
-                  type="button"
-                  onClick={handleConfirmYes}
-                  className="w-full inline-flex items-center justify-center gap-2 px-gutter-xl py-4 rounded-full bg-primary text-on-primary font-label text-title-md hover:bg-warm-cream transition-all duration-state-change shadow-lg"
-                >
-                  <span className="material-symbols-outlined text-title-lg" aria-hidden="true">
-                    check_circle
-                  </span>
-                  <span>
-                    {language === "hi" ? "हाँ, मैं जुड़ गया हूँ।" : "YES, I have joined."}
-                  </span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={handleConfirmNo}
-                  className="w-full inline-flex items-center justify-center gap-2 px-gutter-xl py-4 rounded-full bg-deep-forest-green border border-outline-variant hover:border-primary text-on-surface font-label text-title-md transition-colors"
-                >
-                  <span className="material-symbols-outlined text-title-lg text-secondary" aria-hidden="true">
-                    cancel
-                  </span>
-                  <span>{language === "hi" ? "नहीं, अभी नहीं।" : "NO, not yet."}</span>
-                </button>
-
-                {group && (
-                  <button
-                    type="button"
-                    disabled={reportingFull}
-                    onClick={() => void handleReportGroupFull()}
-                    className="pt-1 font-label text-label-sm text-on-surface-variant hover:text-primary underline disabled:opacity-50"
-                  >
-                    {reportingFull
-                      ? language === "hi"
-                        ? "दूसरा सक्रिय ग्रुप खोज रहे हैं..."
-                        : "Finding another active group..."
-                      : language === "hi"
-                        ? "ग्रुप फुल था? दूसरा सक्रिय ग्रुप लिंक पाएं"
-                        : "Previous group was full? Get another group link"}
-                  </button>
-                )}
-              </div>
-            </>
-          )}
-
-          {/* STAGE 3: Referral Opportunity Screen — Share Karo, Earn Karo! */}
+          {/* STEP 5: Referral Opportunity Screen — Share Karo, Earn Karo! */}
           {stage === "opportunity" && (
             <>
               <div className="w-14 h-14 rounded-full bg-primary/15 border border-primary/40 text-primary flex items-center justify-center">
@@ -731,29 +1143,52 @@ function ReferralPageContent() {
 
               <p className="font-body text-body-md md:text-body-lg text-on-surface-variant max-w-xl text-pretty">
                 {language === "hi"
-                  ? "आप अपने व्यक्तिगत रेफरल लिंक से दोस्तों को DirectDeal में आमंत्रित करके और पात्र ऑर्डर्स पर कमीशन भी कमा सकते हैं।"
-                  : "You can also earn commission by inviting your friends to DirectDeal using your personal referral link. Earn commission on eligible orders."}
+                  ? "अब आप भी अपने दोस्तों को DirectDeal आमंत्रित करके पात्र ऑर्डर्स पर कमीशन कमा सकते हैं।"
+                  : "Ab aap bhi apne friends ko DirectDeal invite karke eligible orders par commission earn kar sakte hain."}
               </p>
+
+              {formError && (
+                <p
+                  role="alert"
+                  className="w-full max-w-md px-3 py-2 rounded-lg bg-error-container/60 text-on-error-container font-body text-body-sm"
+                >
+                  {formError}
+                </p>
+              )}
 
               <div className="w-full max-w-md pt-gutter-xs flex flex-col gap-gutter-sm">
                 <button
                   type="button"
-                  onClick={handleOpenFormFromOpportunity}
-                  className="w-full inline-flex items-center justify-center gap-gutter-sm px-gutter-xl py-4 rounded-full bg-primary text-on-primary font-label text-title-md hover:bg-warm-cream transition-all duration-state-change shadow-lg"
+                  disabled={generatingCode}
+                  onClick={() => void handleGeneratePersonalLink()}
+                  className="w-full inline-flex items-center justify-center gap-gutter-sm px-gutter-xl py-4 rounded-full bg-primary text-on-primary font-label text-title-md hover:bg-warm-cream disabled:opacity-70 transition-all duration-state-change shadow-lg"
                 >
-                  <span className="material-symbols-outlined text-title-lg" aria-hidden="true">
-                    loyalty
-                  </span>
-                  <span>
-                    {language === "hi" ? "मेरा रेफरल लिंक पाएं" : "Get My Referral Link"}
-                  </span>
+                  {generatingCode ? (
+                    <>
+                      <span className="w-4 h-4 rounded-full border-2 border-on-primary border-t-transparent animate-spin" />
+                      <span>
+                        {language === "hi"
+                          ? "आपका रेफरल लिंक बनाया जा रहा है..."
+                          : "Setting up your referral account..."}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <span className="material-symbols-outlined text-title-lg" aria-hidden="true">
+                        loyalty
+                      </span>
+                      <span>
+                        {language === "hi" ? "मेरा रेफरल लिंक पाएं" : "Get My Referral Link"}
+                      </span>
+                    </>
+                  )}
                 </button>
               </div>
             </>
           )}
 
-          {/* STAGE 4: Mobile Number Input & Existing/Created Referral Link */}
-          {stage === "form" && (
+          {/* Direct /referral Experience (NO ?ref= parameter) — Preserved Existing Flow */}
+          {stage === "direct_form" && (
             <>
               <h1 className="font-display text-display-lg-mobile md:text-display-lg text-on-surface text-balance">
                 {language === "hi" ? (
@@ -774,7 +1209,7 @@ function ReferralPageContent() {
               </p>
 
               <form
-                onSubmit={handleReferralSubmit}
+                onSubmit={handleDirectReferralSubmit}
                 noValidate
                 className="w-full max-w-md flex flex-col gap-gutter-sm text-left pt-1"
               >
@@ -796,11 +1231,11 @@ function ReferralPageContent() {
                       autoComplete="tel-national"
                       maxLength={10}
                       value={mobileInput}
-                      disabled={settingUpAccount}
+                      disabled={generatingCode}
                       onChange={(e) => {
                         const digits = e.target.value.replace(/\D/g, "").slice(0, 10);
                         setMobileInput(digits);
-                        if (mobileError) setMobileError(null);
+                        if (formError) setFormError(null);
                       }}
                       placeholder="9876543210"
                       aria-label="10-digit WhatsApp mobile number"
@@ -809,21 +1244,21 @@ function ReferralPageContent() {
                   </div>
                 </label>
 
-                {mobileError && (
+                {formError && (
                   <p
                     role="alert"
                     className="px-3 py-2 rounded-lg bg-error-container/60 text-on-error-container font-body text-body-sm"
                   >
-                    {mobileError}
+                    {formError}
                   </p>
                 )}
 
                 <button
                   type="submit"
-                  disabled={settingUpAccount}
+                  disabled={generatingCode}
                   className="w-full inline-flex items-center justify-center gap-gutter-sm px-gutter-xl py-4 rounded-full bg-primary text-on-primary font-label text-title-md hover:bg-warm-cream disabled:opacity-70 transition-all duration-state-change shadow-lg"
                 >
-                  {settingUpAccount ? (
+                  {generatingCode ? (
                     <>
                       <span className="w-4 h-4 rounded-full border-2 border-on-primary border-t-transparent animate-spin" />
                       <span>
@@ -847,7 +1282,8 @@ function ReferralPageContent() {
             </>
           )}
 
-          {stage === "success" &&
+          {/* Personal Referral Code & Link Display */}
+          {stage === "personal_link" &&
             referralAccount &&
             (() => {
               const personalLink = `${getPublicOrigin()}/referral?ref=${encodeURIComponent(
@@ -882,13 +1318,9 @@ function ReferralPageContent() {
 
                   {referralAccount.referredByCode && (
                     <p className="px-3.5 py-2 rounded-lg bg-secondary-container text-on-secondary-container font-body text-body-sm">
-                      {referralAccount.attributionOutcome === "attributed"
-                        ? language === "hi"
-                          ? `रेफरल कोड ${referralAccount.referredByCode} से सफलतापूर्वक जोड़ा गया।`
-                          : `Linked to original referrer ${referralAccount.referredByCode}.`
-                        : language === "hi"
-                          ? `आपका नंबर पहले से मूल रेफरर (${referralAccount.referredByCode}) से जुड़ा हुआ है।`
-                          : `Your number remains attributed to its original referrer (${referralAccount.referredByCode}).`}
+                      {language === "hi"
+                        ? `मूल रेफरल कोड ${referralAccount.referredByCode} से सुरक्षित रूप से जुड़ा हुआ।`
+                        : `Linked to original referrer ${referralAccount.referredByCode}.`}
                     </p>
                   )}
 
@@ -950,23 +1382,26 @@ function ReferralPageContent() {
                     </div>
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setReferralAccount(null);
-                      setMobileInput("");
-                      setMobileError(null);
-                      setStage("form");
-                    }}
-                    className="font-label text-label-sm text-on-surface-variant hover:text-primary underline"
-                  >
-                    {language === "hi" ? "दूसरा नंबर जांचें" : "Use a different mobile number"}
-                  </button>
+                  {!hasRefInUrl && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        clearReferralSession();
+                        setReferralAccount(null);
+                        setMobileInput("");
+                        setFormError(null);
+                        setStage("direct_form");
+                      }}
+                      className="font-label text-label-sm text-on-surface-variant hover:text-primary underline"
+                    >
+                      {language === "hi" ? "दूसरा नंबर जांचें" : "Use a different mobile number"}
+                    </button>
+                  )}
                 </>
               );
             })()}
 
-          {stage !== "welcome" && stage !== "redirecting" && (
+          {stage === "direct_form" && (
             <div className="w-full pt-gutter-xs border-t border-outline-variant flex flex-col sm:flex-row items-center justify-center gap-2 text-body-sm text-on-surface-variant">
               <span>
                 {language === "hi"

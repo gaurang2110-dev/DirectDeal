@@ -131,6 +131,28 @@ export async function POST(request: Request) {
       await supabase.rpc("increment_group_click", { p_group_id: assignedGroup.id });
     }
 
+    // 5. Look up WhatsApp confirmation status (gracefully degrading if migration 004 isn't run yet) and any existing personal code
+    let whatsappJoinStatus: "pending" | "user_confirmed" = "pending";
+    let whatsappConfirmedAt: string | null = null;
+    if (result.registration_id) {
+      const { data: statusRow, error: statusErr } = await supabase
+        .from("referral_registrations")
+        .select("whatsapp_join_status, whatsapp_confirmed_at")
+        .eq("id", result.registration_id)
+        .maybeSingle();
+      if (!statusErr && statusRow) {
+        whatsappJoinStatus =
+          statusRow.whatsapp_join_status === "user_confirmed" ? "user_confirmed" : "pending";
+        whatsappConfirmedAt = statusRow.whatsapp_confirmed_at || null;
+      }
+    }
+
+    const { data: personalCodeRow } = await supabase
+      .from("referral_codes")
+      .select("referral_code")
+      .eq("owner_mobile", mobileCheck.value)
+      .maybeSingle();
+
     const isAlreadyRegistered = result.outcome === "already_registered";
 
     return NextResponse.json(
@@ -138,6 +160,12 @@ export async function POST(request: Request) {
         ok: true,
         outcome: result.outcome,
         alreadyRegistered: isAlreadyRegistered,
+        registrationId: result.registration_id,
+        customerMobile: mobileCheck.value,
+        referredByCode: result.referral_code || codeCheck.value,
+        whatsappJoinStatus,
+        whatsappConfirmedAt,
+        personalReferralCode: personalCodeRow?.referral_code || null,
         group: assignedGroup,
         message: isAlreadyRegistered
           ? "Your mobile number is already registered with DirectDeal."

@@ -31,6 +31,8 @@ export interface AdminReferralRegistrationRecord {
   eligible_orders_count: number;
   commission_earned: number;
   status: string;
+  whatsapp_join_status?: "pending" | "user_confirmed";
+  whatsapp_confirmed_at?: string | null;
   created_at: string;
 }
 
