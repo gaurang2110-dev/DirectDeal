@@ -1,7 +1,6 @@
 import { NextResponse } from "next/server";
 import { getSupabaseAdminClient, getSupabaseAdminConfigStatus } from "@/lib/supabase/admin";
 import { checkRateLimit, getClientIp } from "@/lib/rateLimit";
-import { selectRandomActiveGroup } from "@/lib/groupSelection";
 import {
   generateRandomReferralCode,
   validateIndianMobile,
@@ -231,19 +230,13 @@ export async function POST(request: Request) {
         attributionOutcome = "already_attributed";
         finalReferredByCode = origCode?.referral_code || null;
       } else {
-        let assignedGroupId: string | null = null;
-        const groupPick = await selectRandomActiveGroup();
-        if (groupPick.ok && groupPick.group) {
-          assignedGroupId = groupPick.group.id;
-        }
-
         const { error: regInsertErr } = await supabase
           .from("referral_registrations")
           .insert({
             customer_mobile: mobileCheck.value,
             referral_code_id: referrerRow.id,
-            assigned_group_id: assignedGroupId,
-            registration_source: "referral_yes_flow",
+            assigned_group_id: null,
+            registration_source: "referral_page",
           });
 
         if (!regInsertErr) {

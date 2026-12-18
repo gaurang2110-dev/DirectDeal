@@ -87,11 +87,11 @@ export function AdminReferralsPanel() {
       : siteConfig.url);
 
   const buildReferralUrl = (code: string) =>
-    `${siteOrigin}/join?ref=${encodeURIComponent(code)}`;
+    `${siteOrigin}/referral?ref=${encodeURIComponent(code)}`;
 
   const buildWhatsAppShareUrl = (code: string) => {
     const link = buildReferralUrl(code);
-    const text = `Join DirectDeal WhatsApp Community for verified shopping deals & cashback offers: ${link}`;
+    const text = `Join DirectDeal's referral program using my invite link and participate in verified shopping deals: ${link}`;
     return `https://wa.me/?text=${encodeURIComponent(text)}`;
   };
 
